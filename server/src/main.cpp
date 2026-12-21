@@ -572,6 +572,133 @@ std::string UnlockedMissionFields()
     return ",\"playable_mission\":" + playable + "],\"playable_realmode\":" + realmode + "]";
 }
 
+// MissionNumber / 10000 is the train line; the numbers below 10000 belong to
+// line 1. Same rule as the catalog generator and the DLL starter list.
+int LineOfMission(int mission)
+{
+    const int prefix = mission / 10000;
+    return prefix == 0 ? 1 : prefix;
+}
+
+// The mission after `mission` on the same line, or 0 at the end of the line.
+int NextMissionOnLine(int mission)
+{
+    const int line = LineOfMission(mission);
+    bool seen = false;
+    for (const int candidate : kGameMissionNumbers) {
+        if (seen) {
+            if (LineOfMission(candidate) != line)
+                return 0;
+            return candidate;
+        }
+        if (candidate == mission)
+            seen = true;
+    }
+    return 0;
+}
+
+// Same arrays as UnlockedMissionFields, but only what the card has earned.
+std::string MissionFields(const std::vector<MissionRow>& rows)
+{
+    std::string playable = "[";
+    std::string realmode = "[";
+    int lastRealMode = 0;
+    for (const MissionRow& row : rows) {
+        if (playable.size() > 1)
+            playable += ',';
+        playable += "[" + std::to_string(row.mission) + "," + std::to_string(row.difficulty) + ","
+            + std::to_string(row.playCount) + "," + std::to_string(row.clearCount) + ","
+            + std::to_string(row.rank) + "," + std::to_string(row.totalScore) + ","
+            + std::to_string(row.nearStop) + "," + std::to_string(row.perfectStop) + ","
+            + std::to_string(row.perfectDouble) + "]";
+        // Real mode opens per mission once it has been cleared on hard,
+        // difficulty 3 of 4, the same gate the cabinet uses.
+        if (row.clearCount > 0 && row.difficulty >= 3 && row.mission != lastRealMode) {
+            if (realmode.size() > 1)
+                realmode += ',';
+            realmode += std::to_string(row.mission);
+            lastRealMode = row.mission;
+        }
+    }
+    return ",\"playable_mission\":" + playable + "],\"playable_realmode\":" + realmode + "]";
+}
+
+// gameresult and gamemissionresult carry the mission, the difficulty and the
+// score blocks. Anything missing stays zero so a partial body still records.
+MissionRow MissionResultFromBody(const Fields& fields)
+{
+    MissionRow row;
+    row.mission = fields.missionId;
+    row.difficulty = fields.difficulty;
+    std::string block;
+    if (JsonExtract(fields.body, "score", block))
+        row.totalScore = JsonInt(JsonLookup(block, "Total"), 0);
+    if (JsonExtract(fields.body, "stat_data", block)) {
+        row.nearStop = JsonInt(JsonLookup(block, "near_stop"), 0) ? 1 : 0;
+        row.perfectStop = JsonInt(JsonLookup(block, "perfect_stop"), 0) ? 1 : 0;
+        row.perfectDouble = JsonInt(JsonLookup(block, "perfect_double"), 0) ? 1 : 0;
+    }
+    return row;
+}
+
+struct UnlockOutcome {
+    bool openHigh = false;
+    bool clMission = false;
+};
+
+// The arcade rule: a clear opens the next difficulty of the mission just
+// driven and the next mission on the same line. Both are stored on the card,
+// so the next login hands out exactly those rows.
+UnlockOutcome RecordFinishedMission(ContentDb& db, const Fields& fields, const ServerOptions& options)
+{
+    UnlockOutcome outcome;
+    if (options.unlockAll || fields.playerId <= 0 || fields.missionId <= 0 || fields.difficulty <= 0)
+        return outcome;
+
+    // The result body's difficulty and the login rows need not count from the
+    // same base. Snap to the difficulty the card actually holds for this
+    // mission so a clear cannot invent a neighbour that was never unlocked.
+    const std::vector<MissionRow> rows = db.Missions(fields.playerId);
+    int difficulty = fields.difficulty;
+    bool matched = false;
+    for (const MissionRow& row : rows) {
+        if (row.mission == fields.missionId && row.difficulty == difficulty) {
+            matched = true;
+            break;
+        }
+    }
+    if (!matched) {
+        for (const int delta : {-1, 1}) {
+            for (const MissionRow& row : rows) {
+                if (row.mission == fields.missionId && row.difficulty == difficulty + delta) {
+                    difficulty = row.difficulty;
+                    matched = true;
+                    break;
+                }
+            }
+            if (matched)
+                break;
+        }
+    }
+
+    MissionRow result = MissionResultFromBody(fields);
+    result.difficulty = difficulty;
+    db.RecordMissionResult(fields.playerId, result, true);
+
+    if (difficulty < kDifficultyCount) {
+        db.UnlockMission(fields.playerId, fields.missionId, difficulty + 1);
+        outcome.openHigh = true;
+    }
+    const int next = NextMissionOnLine(fields.missionId);
+    if (next > 0) {
+        db.UnlockMission(fields.playerId, next, 1);
+        if (difficulty > 1)
+            db.UnlockMission(fields.playerId, next, difficulty);
+        outcome.clMission = true;
+    }
+    return outcome;
+}
+
 std::string RankingJson(const std::vector<RankRow>& rows, bool includeReward)
 {
     int64_t startAt = 1767225600000LL;
@@ -699,11 +826,12 @@ std::string GameResultJson()
     return std::string("{\"rank\":") + kRunRank + ",\"clear_flag\":true}";
 }
 
-std::string MissionResultJson()
+std::string MissionResultJson(bool openHigh, bool clMission)
 {
     // sub_1402122A0 reads rank grade strings, a clear bool object, open_high, and cl_mission.
     return std::string("{\"rank\":") + kMissionRank + ",\"clear\":" + kMissionClear
-        + ",\"open_high\":false,\"cl_mission\":false}";
+        + ",\"open_high\":" + (openHigh ? "true" : "false")
+        + ",\"cl_mission\":" + (clMission ? "true" : "false") + "}";
 }
 
 std::string GameTotalJson(ContentDb& db, int64_t playerId)
@@ -743,6 +871,10 @@ std::string Dispatch(ContentDb& db, const std::string& command, const Fields& fi
                 db.TopUpMeisterPoint(fields.playerId, kUnlockedMeisterPoint);
                 return PlayerJson(db, db.PlayerById(fields.playerId), true, UnlockedMissionFields());
             }
+            // A card with no missions yet starts on the beginner set.
+            db.SeedStarterMissions(fields.playerId);
+            return PlayerJson(db, db.PlayerById(fields.playerId), true,
+                              MissionFields(db.Missions(fields.playerId)));
         }
         return PlayerJson(db, db.PlayerById(fields.playerId), true);
     }
@@ -813,6 +945,7 @@ std::string Dispatch(ContentDb& db, const std::string& command, const Fields& fi
     if (command == "gamestart")
         return PlayerJson(db, db.GameStart(fields.playerId), true);
     if (command == "gameresult" || command == "gameover" || command == "result") {
+        RecordFinishedMission(db, fields, options);
         db.ApplyProgress(fields.playerId, fields.body);
         db.SaveCommandBody(fields.playerId, command, fields.body);
         if (command == "gameresult")
@@ -832,9 +965,10 @@ std::string Dispatch(ContentDb& db, const std::string& command, const Fields& fi
         return "{\"voice\":0,\"priority\":0}";
     }
     if (command == "gamemissionresult") {
+        const UnlockOutcome outcome = RecordFinishedMission(db, fields, options);
         db.ApplyProgress(fields.playerId, fields.body);
         db.SaveCommandBody(fields.playerId, command, fields.body);
-        return MissionResultJson();
+        return MissionResultJson(outcome.openHigh, outcome.clMission);
     }
     if (command == "getmissionranking" || command == "ranking" || command == "getstoremileageranking"
         || command == "ranking_reward") {

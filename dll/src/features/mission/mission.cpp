@@ -73,6 +73,7 @@ constexpr int kNormalMissionData = 0x168;
 constexpr int kNormalMissionCount = 0x170;
 
 constexpr int kPlayableCount = 128;
+constexpr int kPlayableData = 120;
 constexpr int kRealModeCount = 144;
 constexpr int kDifficultyCount = 4;
 constexpr int kRecordBytes = 48;
@@ -275,7 +276,7 @@ bool CatalogContains(int mission)
 void ReportReleased()
 {
     if (g_reportedEmpty.exchange(1, std::memory_order_relaxed) == 0)
-        LOG("Release map missed; releasing the built-in catalog (%zu)", kMissionCount);
+        LOG("Release map missed; releasing the card's own rows");
 }
 
 void ReportReleaseList(int count)
@@ -283,7 +284,7 @@ void ReportReleaseList(int count)
     if (count <= 0)
     {
         if (g_reportedReleaseFill.exchange(1, std::memory_order_relaxed) == 0)
-            LOG("Release list was empty; filled the built-in catalog (%zu)", kMissionCount);
+            LOG("Release list was empty; filled it from the card");
         return;
     }
     if (g_reportedReleaseSeen.exchange(1, std::memory_order_relaxed) == 0)
@@ -292,7 +293,7 @@ void ReportReleaseList(int count)
 
 // Same record the release-list copy writes: vtable, mission, difficulty, then
 // the score ints. The caller destroys the buffer; scores stay zero.
-bool FillCatalogRecords(ScriptArray* array)
+[[maybe_unused]] bool FillCatalogRecords(ScriptArray* array)
 {
     array->data = nullptr;
     array->count = 0;
@@ -322,6 +323,133 @@ bool FillCatalogRecords(ScriptArray* array)
         }
     }
     return true;
+}
+
+// The login arrays live at player+120 (records, stride 48), with their counts
+// at +128. Read defensively: a wrong offset must not become a garbage list.
+bool ReadPlayableRows(const void* self, const PlayableRecord** rows, int* count)
+{
+    *rows = nullptr;
+    *count = 0;
+    if (self == nullptr)
+        return false;
+    __try
+    {
+        const auto* bytes = static_cast<const unsigned char*>(self);
+        const int total = *reinterpret_cast<const int*>(bytes + kPlayableCount);
+        const void* data = *reinterpret_cast<void* const*>(bytes + kPlayableData);
+        if (total <= 0 || total > 8192 || data == nullptr)
+            return false;
+        const auto* records = static_cast<const PlayableRecord*>(data);
+        const int probe = total < 8 ? total : 8;
+        for (int i = 0; i < probe; ++i)
+        {
+            if (!CatalogContains(records[i].mission))
+                return false;
+        }
+        *rows = records;
+        *count = total;
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+// Copy the card's own rows, so the release list reports what was earned and
+// nothing else. A played mission no longer re-announces the whole catalog.
+bool FillRecordsFromPlayable(const void* self, ScriptArray* array)
+{
+    const PlayableRecord* rows = nullptr;
+    int total = 0;
+    if (g_resizeRecords == nullptr || !ReadPlayableRows(self, &rows, &total))
+        return false;
+    array->data = nullptr;
+    array->count = total;
+    array->max = 0;
+    g_resizeRecords(array, total, 0);
+    if (array->data == nullptr)
+    {
+        array->count = 0;
+        array->max = 0;
+        return false;
+    }
+    auto* records = static_cast<PlayableRecord*>(array->data);
+    for (int i = 0; i < total; ++i)
+    {
+        PlayableRecord record = rows[i];
+        record.vtable = g_recordVtable;
+        records[i] = record;
+    }
+    return true;
+}
+
+// MissionNumber / 10000 is the train line the mission command asks for; the
+// numbers below 10000 belong to line 1. Same rule as the catalog tool.
+int MissionLine(int number)
+{
+    const int prefix = number / 10000;
+    return prefix == 0 ? 1 : prefix;
+}
+
+// A card with no rows starts where the cabinet does: the first mission of
+// every line, easiest difficulty only.
+bool FillStarterRecords(ScriptArray* array)
+{
+    int starters[32] = {};
+    int total = 0;
+    int lastLine = -1;
+    for (const int mission : kGameMissionNumbers)
+    {
+        const int line = MissionLine(mission);
+        if (line == lastLine)
+            continue;
+        lastLine = line;
+        if (total < static_cast<int>(sizeof(starters) / sizeof(starters[0])))
+            starters[total++] = mission;
+    }
+    if (total == 0)
+        return false;
+    array->data = nullptr;
+    array->count = total;
+    array->max = 0;
+    g_resizeRecords(array, total, 0);
+    if (array->data == nullptr)
+    {
+        array->count = 0;
+        array->max = 0;
+        return false;
+    }
+    auto* records = static_cast<PlayableRecord*>(array->data);
+    for (int i = 0; i < total; ++i)
+    {
+        PlayableRecord record{};
+        record.vtable = g_recordVtable;
+        record.mission = starters[i];
+        record.difficulty = 1; // Same value the content server sends at login.
+        record.rank = 1;       // EScoreRankType D; nothing played yet.
+        records[i] = record;
+    }
+    return true;
+}
+
+// The two release-list copies do not receive the same object: the getter is
+// handed the player, the copy is handed the mission object. Remember the
+// player from the login list calls so both can read the card's rows.
+std::atomic<const void*> g_playerProfile{nullptr};
+
+const void* PlayerForRecords(const void* self)
+{
+    const void* cached = g_playerProfile.load(std::memory_order_relaxed);
+    return cached != nullptr ? cached : self;
+}
+
+bool FillCardRecords(const void* self, ScriptArray* array)
+{
+    if (FillRecordsFromPlayable(self, array))
+        return true;
+    return FillStarterRecords(array);
 }
 
 char __fastcall CheckReleaseMissionDetour(void* self, int mission, unsigned char hasProfessional)
@@ -360,8 +488,9 @@ void* __fastcall GetPlayableMissionDataDetour(void* self, void* out)
     if (self == nullptr || out == nullptr || !ProfileHasNoRelease(self) || g_resizeRecords == nullptr)
         return g_originalMissionData(self, out);
 
+    g_playerProfile.store(self, std::memory_order_relaxed);
     // Match sub_140225870: count is stored before the allocator, which writes max.
-    if (!FillCatalogRecords(static_cast<ScriptArray*>(out)))
+    if (!FillCardRecords(self, static_cast<ScriptArray*>(out)))
     {
         LOG("ERROR: offline mission list was not allocated");
         return out;
@@ -375,23 +504,13 @@ void* __fastcall GetPlayableRealModeListDetour(void* self, void* out)
     if (self == nullptr || out == nullptr || !ProfileHasNoRelease(self) || g_resizeInts == nullptr)
         return g_originalRealModeList(self, out);
 
+    g_playerProfile.store(self, std::memory_order_relaxed);
+    // Real mode opens per mission on the card, so an empty profile gets an
+    // empty list instead of the whole catalog.
     auto* array = static_cast<ScriptArray*>(out);
-    const int total = static_cast<int>(kMissionCount);
     array->data = nullptr;
-    array->count = total;
+    array->count = 0;
     array->max = 0;
-    g_resizeInts(array, total, 0);
-    if (array->data == nullptr)
-    {
-        array->count = 0;
-        array->max = 0;
-        LOG("ERROR: offline real-mode list was not allocated");
-        return out;
-    }
-    auto* numbers = static_cast<int*>(array->data);
-    for (std::size_t i = 0; i < kMissionCount; ++i)
-        numbers[i] = kGameMissionNumbers[i];
-    ReportReleased();
     return out;
 }
 
@@ -411,7 +530,7 @@ void* __fastcall GetReleaseMissionListDetour(void* self, void* out)
         ReportReleaseList(count);
         return g_originalReleaseList(self, out);
     }
-    if (!FillCatalogRecords(static_cast<ScriptArray*>(out)))
+    if (!FillCardRecords(self, static_cast<ScriptArray*>(out)))
     {
         LOG("ERROR: release list was not allocated");
         return out;
@@ -430,7 +549,8 @@ void* __fastcall CopyReleaseMissionListDetour(void* self, void* out)
         ReportReleaseList(count);
         return g_originalCopyRelease(self, out);
     }
-    if (!FillCatalogRecords(static_cast<ScriptArray*>(out)))
+    // `self` here is the mission object, so the player comes from the cache.
+    if (!FillCardRecords(PlayerForRecords(nullptr), static_cast<ScriptArray*>(out)))
     {
         LOG("ERROR: release list was not allocated");
         return out;
