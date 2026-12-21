@@ -470,7 +470,7 @@ std::atomic<int> g_dumpedTable{0};
 void LogQuery(std::atomic<int>& seen, const char* hook, int mission, int difficulty, int verdict)
 {
     const int index = seen.fetch_add(1, std::memory_order_relaxed);
-    if (index < 16)
+    if (index < 400)
         LOG("mission query %s #%d mission=%d difficulty=%d verdict=%d",
             hook, index, mission, difficulty, verdict);
 }
