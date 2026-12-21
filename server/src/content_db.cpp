@@ -1354,28 +1354,38 @@ bool ContentDb::SeedStarterMissions(int64_t playerId)
 {
     if (playerId <= 0)
         return false;
+    // Rows below 10000 cannot be earned: every check counts from the 10xxx
+    // blocks. An early build seeded them, so drop them here.
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, "SELECT COUNT(*) FROM missions WHERE player_id = ?;", -1, &stmt, nullptr) != SQLITE_OK)
-        return false;
-    sqlite3_bind_int64(stmt, 1, playerId);
-    int existing = 0;
-    if (sqlite3_step(stmt) == SQLITE_ROW)
-        existing = sqlite3_column_int(stmt, 0);
+    if (sqlite3_prepare_v2(db_, "DELETE FROM missions WHERE player_id = ? AND mission < 10000;", -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, playerId);
+        sqlite3_step(stmt);
+    }
     sqlite3_finalize(stmt);
-    if (existing > 0)
-        return false;
 
+    // One opening mission per line that has none yet. A card that already has
+    // progress on a line keeps exactly what it earned.
     int lastLine = -1;
     for (const int mission : kGameMissionNumbers) {
-        // Skip the line-1 entries below 10000: the cabinet opens on the first
-        // mission of each numbered line, not on those.
         if (mission < 10000)
             continue;
         const int line = LineOfMission(mission);
         if (line == lastLine)
             continue;
         lastLine = line;
-        UnlockMission(playerId, mission, 1);
+
+        stmt = nullptr;
+        const char* countSql = "SELECT COUNT(*) FROM missions WHERE player_id = ? AND mission / 10000 = ?;";
+        if (sqlite3_prepare_v2(db_, countSql, -1, &stmt, nullptr) != SQLITE_OK)
+            continue;
+        sqlite3_bind_int64(stmt, 1, playerId);
+        sqlite3_bind_int(stmt, 2, line);
+        int existing = 0;
+        if (sqlite3_step(stmt) == SQLITE_ROW)
+            existing = sqlite3_column_int(stmt, 0);
+        sqlite3_finalize(stmt);
+        if (existing == 0)
+            UnlockMission(playerId, mission, 1);
     }
     return true;
 }
