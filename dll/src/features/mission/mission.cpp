@@ -487,8 +487,13 @@ void DumpBuiltInTable(const void* self)
         return;
     __try
     {
-        const void* missionObject = *reinterpret_cast<void* const*>(
-            static_cast<const unsigned char*>(self) + kMissionObject);
+        // Some callers hand over the mission object, others the player. The
+        // table count decides: the player reaches it through +0x68.
+        const void* missionObject = self;
+        if (*reinterpret_cast<const int*>(
+                static_cast<const unsigned char*>(missionObject) + kNormalMissionCount) <= 0)
+            missionObject = *reinterpret_cast<void* const*>(
+                static_cast<const unsigned char*>(self) + kMissionObject);
         if (missionObject == nullptr)
         {
             LOG("built-in table: no mission object");
@@ -500,7 +505,7 @@ void DumpBuiltInTable(const void* self)
         LOG("built-in table: count=%d", count);
         if (data == nullptr || count <= 0 || count > 4096)
             return;
-        const int limit = count < 40 ? count : 40;
+        const int limit = count < 120 ? count : 120;
         for (int i = 0; i < limit; ++i)
         {
             const auto* row = static_cast<const unsigned char*>(data) + i * kNormalMissionStride;
@@ -1109,6 +1114,7 @@ void __fastcall ApplyMissionDataDetour(void* self, void* incoming)
         {
             LOG("ApplyMissionData kept %d built-in rows; incoming count %d",
                 selfCount, incomingCount);
+            DumpBuiltInTable(self);
         }
         return;
     }
