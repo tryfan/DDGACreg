@@ -580,12 +580,12 @@ int LineOfMission(int mission)
     return prefix == 0 ? 1 : prefix;
 }
 
-// The mission after `mission` on the same line, or 0 at the end of the line.
+// The next mission on the same line, in the order the line screen lists them.
 int NextMissionOnLine(int mission)
 {
     const int line = LineOfMission(mission);
     bool seen = false;
-    for (const int candidate : kGameMissionNumbers) {
+    for (const int candidate : kNormalMissionNumbers) {
         if (seen) {
             if (LineOfMission(candidate) != line)
                 return 0;

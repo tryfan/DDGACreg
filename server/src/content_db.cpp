@@ -4,6 +4,7 @@
 
 #include "sqlite3.h"
 
+#include <algorithm>
 #include <ctime>
 #include <iostream>
 #include <iterator>
@@ -1354,37 +1355,44 @@ bool ContentDb::SeedStarterMissions(int64_t playerId)
 {
     if (playerId <= 0)
         return false;
-    // Rows below 10000 cannot be earned: every check counts from the 10xxx
-    // blocks. An early build seeded them, so drop them here.
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, "DELETE FROM missions WHERE player_id = ? AND mission < 10000;", -1, &stmt, nullptr) == SQLITE_OK) {
-        sqlite3_bind_int64(stmt, 1, playerId);
-        sqlite3_step(stmt);
-    }
-    sqlite3_finalize(stmt);
 
-    // One opening mission per line that has none yet. A card that already has
-    // progress on a line keeps exactly what it earned.
-    int lastLine = -1;
-    for (const int mission : kGameMissionNumbers) {
-        if (mission < 10000)
+    const auto normalBegin = std::begin(kNormalMissionNumbers);
+    const auto normalEnd = std::end(kNormalMissionNumbers);
+    auto onList = [&](int mission) {
+        return std::binary_search(normalBegin, normalEnd, mission);
+    };
+
+    // The line screen only lists the 106 built-in missions. An earlier build
+    // seeded catalog numbers that never show up, so drop anything off the list.
+    for (const MissionRow& row : Missions(playerId)) {
+        if (onList(row.mission))
             continue;
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, "DELETE FROM missions WHERE player_id = ? AND mission = ?;", -1, &stmt, nullptr) == SQLITE_OK) {
+            sqlite3_bind_int64(stmt, 1, playerId);
+            sqlite3_bind_int(stmt, 2, row.mission);
+            sqlite3_step(stmt);
+        }
+        sqlite3_finalize(stmt);
+    }
+
+    // One opening mission for every line that has none yet. A line that
+    // already holds something keeps exactly what was earned there.
+    int lastLine = -1;
+    for (const int mission : kNormalMissionNumbers) {
         const int line = LineOfMission(mission);
         if (line == lastLine)
             continue;
         lastLine = line;
 
-        stmt = nullptr;
-        const char* countSql = "SELECT COUNT(*) FROM missions WHERE player_id = ? AND mission / 10000 = ?;";
-        if (sqlite3_prepare_v2(db_, countSql, -1, &stmt, nullptr) != SQLITE_OK)
-            continue;
-        sqlite3_bind_int64(stmt, 1, playerId);
-        sqlite3_bind_int(stmt, 2, line);
-        int existing = 0;
-        if (sqlite3_step(stmt) == SQLITE_ROW)
-            existing = sqlite3_column_int(stmt, 0);
-        sqlite3_finalize(stmt);
-        if (existing == 0)
+        bool has = false;
+        for (const MissionRow& row : Missions(playerId)) {
+            if (LineOfMission(row.mission) == line) {
+                has = true;
+                break;
+            }
+        }
+        if (!has)
             UnlockMission(playerId, mission, 1);
     }
     return true;

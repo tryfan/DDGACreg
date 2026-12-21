@@ -402,12 +402,8 @@ int StarterMissionNumbers(int* out, int capacity)
 {
     int total = 0;
     int lastLine = -1;
-    for (const int mission : kGameMissionNumbers)
+    for (const int mission : kNormalMissionNumbers)
     {
-        // The numbers below 10000 are line 1 too, but they are not the
-        // cabinet's opening missions; the first 10xxx entry is.
-        if (mission < 10000)
-            continue;
         const int line = MissionLine(mission);
         if (line == lastLine)
             continue;
