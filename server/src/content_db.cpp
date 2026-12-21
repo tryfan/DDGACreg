@@ -1367,6 +1367,10 @@ bool ContentDb::SeedStarterMissions(int64_t playerId)
 
     int lastLine = -1;
     for (const int mission : kGameMissionNumbers) {
+        // Skip the line-1 entries below 10000: the cabinet opens on the first
+        // mission of each numbered line, not on those.
+        if (mission < 10000)
+            continue;
         const int line = LineOfMission(mission);
         if (line == lastLine)
             continue;

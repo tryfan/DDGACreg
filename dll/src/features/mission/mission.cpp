@@ -75,6 +75,7 @@ constexpr int kNormalMissionCount = 0x170;
 constexpr int kPlayableCount = 128;
 constexpr int kPlayableData = 120;
 constexpr int kRealModeCount = 144;
+constexpr int kRealModeData = 136;
 constexpr int kDifficultyCount = 4;
 constexpr int kRecordBytes = 48;
 
@@ -395,20 +396,32 @@ int MissionLine(int number)
 
 // A card with no rows starts where the cabinet does: the first mission of
 // every line, easiest difficulty only.
-bool FillStarterRecords(ScriptArray* array)
+// A card with no rows starts where the cabinet does: the first mission of
+// every line, easiest difficulty only.
+int StarterMissionNumbers(int* out, int capacity)
 {
-    int starters[32] = {};
     int total = 0;
     int lastLine = -1;
     for (const int mission : kGameMissionNumbers)
     {
+        // The numbers below 10000 are line 1 too, but they are not the
+        // cabinet's opening missions; the first 10xxx entry is.
+        if (mission < 10000)
+            continue;
         const int line = MissionLine(mission);
         if (line == lastLine)
             continue;
         lastLine = line;
-        if (total < static_cast<int>(sizeof(starters) / sizeof(starters[0])))
-            starters[total++] = mission;
+        if (total < capacity)
+            out[total++] = mission;
     }
+    return total;
+}
+
+bool FillStarterRecords(ScriptArray* array)
+{
+    int starters[32] = {};
+    const int total = StarterMissionNumbers(starters, static_cast<int>(sizeof(starters) / sizeof(starters[0])));
     if (total == 0)
         return false;
     array->data = nullptr;
@@ -452,11 +465,79 @@ bool FillCardRecords(const void* self, ScriptArray* array)
     return FillStarterRecords(array);
 }
 
+// The line screen lists the game's built-in missions and asks these per
+// mission checks whether each one is open. They used to answer "yes" for the
+// whole catalog, which is why every line showed everything as new and open.
+// Answer from the card instead: the login rows, or the beginner set when the
+// card has none. `difficulty` is the login spelling (1..4); pass 0 for any.
+bool CardHoldsMission(int mission, int difficulty)
+{
+    const void* profile = g_playerProfile.load(std::memory_order_relaxed);
+    const PlayableRecord* rows = nullptr;
+    int total = 0;
+    if (ReadPlayableRows(profile, &rows, &total))
+    {
+        for (int i = 0; i < total; ++i)
+        {
+            if (rows[i].mission != mission)
+                continue;
+            if (difficulty <= 0 || rows[i].difficulty == difficulty)
+                return true;
+        }
+        return false;
+    }
+    if (difficulty > 1)
+        return false;
+    int starters[32] = {};
+    const int count = StarterMissionNumbers(starters, static_cast<int>(sizeof(starters) / sizeof(starters[0])));
+    for (int i = 0; i < count; ++i)
+    {
+        if (starters[i] == mission)
+            return true;
+    }
+    return false;
+}
+
+// Real mode numbers live at player+136, count at +144, one int each.
+bool CardHoldsRealMode(int mission)
+{
+    const void* profile = g_playerProfile.load(std::memory_order_relaxed);
+    if (profile == nullptr || mission <= 0)
+        return false;
+    __try
+    {
+        const auto* bytes = static_cast<const unsigned char*>(profile);
+        const int total = *reinterpret_cast<const int*>(bytes + kRealModeCount);
+        const void* data = *reinterpret_cast<void* const*>(bytes + kRealModeData);
+        if (total <= 0 || total > 8192 || data == nullptr)
+            return false;
+        const auto* numbers = static_cast<const int*>(data);
+        const int probe = total < 4 ? total : 4;
+        for (int i = 0; i < probe; ++i)
+        {
+            if (!CatalogContains(numbers[i]))
+                return false;
+        }
+        for (int i = 0; i < total; ++i)
+        {
+            if (numbers[i] == mission)
+                return true;
+        }
+        return false;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
 char __fastcall CheckReleaseMissionDetour(void* self, int mission, unsigned char hasProfessional)
 {
     TraceCall(g_traceCheck, "CheckReleaseMission", self);
     const char released = g_originalCheckRelease(self, mission, hasProfessional);
     if (released || self == nullptr || !CatalogContains(mission))
+        return released;
+    if (!CardHoldsMission(mission, 0))
         return released;
     ReportReleased();
     return 1;
@@ -468,6 +549,9 @@ char __fastcall GetPlayableMissionDetour(void* self, int mission, unsigned char 
     const char found = g_originalMission(self, mission, difficulty, out);
     if (found || self == nullptr || difficulty >= kDifficultyCount || !CatalogContains(mission))
         return found;
+    // `difficulty` counts from zero here; the login rows count from one.
+    if (!CardHoldsMission(mission, static_cast<int>(difficulty) + 1))
+        return found;
     // The miss path already wrote the mission number and difficulty into out.
     ReportReleased();
     return 1;
@@ -478,6 +562,8 @@ bool __fastcall GetPlayableRealModeDetour(void* self, int mission)
     const bool found = g_originalRealMode(self, mission);
     if (found || self == nullptr || !CatalogContains(mission))
         return found;
+    if (!CardHoldsRealMode(mission))
+        return found;
     ReportReleased();
     return true;
 }
@@ -485,10 +571,11 @@ bool __fastcall GetPlayableRealModeDetour(void* self, int mission)
 void* __fastcall GetPlayableMissionDataDetour(void* self, void* out)
 {
     TraceCall(g_traceMissionData, "GetPlayableMissionData", self);
+    if (self != nullptr)
+        g_playerProfile.store(self, std::memory_order_relaxed);
     if (self == nullptr || out == nullptr || !ProfileHasNoRelease(self) || g_resizeRecords == nullptr)
         return g_originalMissionData(self, out);
 
-    g_playerProfile.store(self, std::memory_order_relaxed);
     // Match sub_140225870: count is stored before the allocator, which writes max.
     if (!FillCardRecords(self, static_cast<ScriptArray*>(out)))
     {
@@ -501,10 +588,11 @@ void* __fastcall GetPlayableMissionDataDetour(void* self, void* out)
 
 void* __fastcall GetPlayableRealModeListDetour(void* self, void* out)
 {
+    if (self != nullptr)
+        g_playerProfile.store(self, std::memory_order_relaxed);
     if (self == nullptr || out == nullptr || !ProfileHasNoRelease(self) || g_resizeInts == nullptr)
         return g_originalRealModeList(self, out);
 
-    g_playerProfile.store(self, std::memory_order_relaxed);
     // Real mode opens per mission on the card, so an empty profile gets an
     // empty list instead of the whole catalog.
     auto* array = static_cast<ScriptArray*>(out);
@@ -521,6 +609,7 @@ void* __fastcall GetReleaseMissionListDetour(void* self, void* out)
     const void* missionObject = nullptr;
     if (self != nullptr)
     {
+        g_playerProfile.store(self, std::memory_order_relaxed);
         missionObject = *reinterpret_cast<void* const*>(
             static_cast<const unsigned char*>(self) + kMissionObject);
     }
