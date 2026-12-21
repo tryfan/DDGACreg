@@ -1362,20 +1362,8 @@ bool ContentDb::SeedStarterMissions(int64_t playerId)
         return std::binary_search(normalBegin, normalEnd, mission);
     };
 
-    // The line screen only lists the 106 built-in missions. An earlier build
-    // seeded catalog numbers that never show up, so drop anything off the list.
-    for (const MissionRow& row : Missions(playerId)) {
-        if (onList(row.mission))
-            continue;
-        sqlite3_stmt* stmt = nullptr;
-        if (sqlite3_prepare_v2(db_, "DELETE FROM missions WHERE player_id = ? AND mission = ?;", -1, &stmt, nullptr) == SQLITE_OK) {
-            sqlite3_bind_int64(stmt, 1, playerId);
-            sqlite3_bind_int(stmt, 2, row.mission);
-            sqlite3_step(stmt);
-        }
-        sqlite3_finalize(stmt);
-    }
-
+    // Do not delete rows here: the card may hold missions that are not in the
+    // 106-row built-in table, and earlier builds used both sets.
     // One opening mission for every line that has none yet. A line that
     // already holds something keeps exactly what was earned there.
     int lastLine = -1;
@@ -1393,14 +1381,14 @@ bool ContentDb::SeedStarterMissions(int64_t playerId)
             }
         }
         if (!has)
-            UnlockMission(playerId, mission, 1);
+            UnlockMission(playerId, mission, 0);
     }
     return true;
 }
 
 bool ContentDb::RecordMissionResult(int64_t playerId, const MissionRow& result, bool clear)
 {
-    if (playerId <= 0 || result.mission <= 0 || result.difficulty <= 0)
+    if (playerId <= 0 || result.mission <= 0 || result.difficulty < 0)
         return false;
     sqlite3_stmt* stmt = nullptr;
     const char* sql =
@@ -1433,7 +1421,7 @@ bool ContentDb::RecordMissionResult(int64_t playerId, const MissionRow& result, 
 
 bool ContentDb::UnlockMission(int64_t playerId, int mission, int difficulty)
 {
-    if (playerId <= 0 || mission <= 0 || difficulty <= 0)
+    if (playerId <= 0 || mission <= 0 || difficulty < 0)
         return false;
     sqlite3_stmt* stmt = nullptr;
     const char* sql =

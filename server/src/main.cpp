@@ -652,7 +652,7 @@ struct UnlockOutcome {
 UnlockOutcome RecordFinishedMission(ContentDb& db, const Fields& fields, const ServerOptions& options)
 {
     UnlockOutcome outcome;
-    if (options.unlockAll || fields.playerId <= 0 || fields.missionId <= 0 || fields.difficulty <= 0)
+    if (options.unlockAll || fields.playerId <= 0 || fields.missionId <= 0 || fields.difficulty < 0)
         return outcome;
 
     // The result body's difficulty and the login rows need not count from the
