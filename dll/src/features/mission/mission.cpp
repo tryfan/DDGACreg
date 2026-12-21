@@ -465,6 +465,58 @@ bool FillCardRecords(const void* self, ScriptArray* array)
     return FillStarterRecords(array);
 }
 
+// Temporary: show what the line screen asks for and what we answer.
+std::atomic<int> g_queryCheck{0};
+std::atomic<int> g_queryPlayable{0};
+std::atomic<int> g_queryReal{0};
+std::atomic<int> g_dumpedTable{0};
+
+void LogQuery(std::atomic<int>& seen, const char* hook, int mission, int difficulty, int verdict)
+{
+    const int index = seen.fetch_add(1, std::memory_order_relaxed);
+    if (index < 16)
+        LOG("mission query %s #%d mission=%d difficulty=%d verdict=%d",
+            hook, index, mission, difficulty, verdict);
+}
+
+// Row layout of the table the line screen reads: mission number at +8, line
+// type at +0x6D, category at +0xD, isNormalMode at +0x94.
+void DumpBuiltInTable(const void* self)
+{
+    if (g_dumpedTable.exchange(1) != 0 || self == nullptr)
+        return;
+    __try
+    {
+        const void* missionObject = *reinterpret_cast<void* const*>(
+            static_cast<const unsigned char*>(self) + kMissionObject);
+        if (missionObject == nullptr)
+        {
+            LOG("built-in table: no mission object");
+            return;
+        }
+        const auto* bytes = static_cast<const unsigned char*>(missionObject);
+        const int count = *reinterpret_cast<const int*>(bytes + kNormalMissionCount);
+        const void* data = *reinterpret_cast<void* const*>(bytes + kNormalMissionData);
+        LOG("built-in table: count=%d", count);
+        if (data == nullptr || count <= 0 || count > 4096)
+            return;
+        const int limit = count < 40 ? count : 40;
+        for (int i = 0; i < limit; ++i)
+        {
+            const auto* row = static_cast<const unsigned char*>(data) + i * kNormalMissionStride;
+            LOG("built-in row %d: mission=%d line=%d category=%d normal=%d", i,
+                *reinterpret_cast<const int*>(row + kMissionNumberOffset),
+                static_cast<int>(row[kLineTypeOffset]),
+                static_cast<int>(row[kCategoryOffset]),
+                static_cast<int>(row[kIsNormalModeOffset]));
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        LOG("built-in table: read failed");
+    }
+}
+
 // The line screen lists the game's built-in missions and asks these per
 // mission checks whether each one is open. They used to answer "yes" for the
 // whole catalog, which is why every line showed everything as new and open.
@@ -537,7 +589,9 @@ char __fastcall CheckReleaseMissionDetour(void* self, int mission, unsigned char
     const char released = g_originalCheckRelease(self, mission, hasProfessional);
     if (released || self == nullptr || !CatalogContains(mission))
         return released;
-    if (!CardHoldsMission(mission, 0))
+    const bool held = CardHoldsMission(mission, 0);
+    LogQuery(g_queryCheck, "CheckReleaseMission", mission, -1, held ? 1 : 0);
+    if (!held)
         return released;
     ReportReleased();
     return 1;
@@ -550,7 +604,9 @@ char __fastcall GetPlayableMissionDetour(void* self, int mission, unsigned char 
     if (found || self == nullptr || difficulty >= kDifficultyCount || !CatalogContains(mission))
         return found;
     // `difficulty` counts from zero here; the login rows count from one.
-    if (!CardHoldsMission(mission, static_cast<int>(difficulty) + 1))
+    const bool held = CardHoldsMission(mission, static_cast<int>(difficulty) + 1);
+    LogQuery(g_queryPlayable, "GetPlayableMission", mission, static_cast<int>(difficulty), held ? 1 : 0);
+    if (!held)
         return found;
     // The miss path already wrote the mission number and difficulty into out.
     ReportReleased();
@@ -562,7 +618,9 @@ bool __fastcall GetPlayableRealModeDetour(void* self, int mission)
     const bool found = g_originalRealMode(self, mission);
     if (found || self == nullptr || !CatalogContains(mission))
         return found;
-    if (!CardHoldsRealMode(mission))
+    const bool held = CardHoldsRealMode(mission);
+    LogQuery(g_queryReal, "GetPlayableRealMode", mission, -1, held ? 1 : 0);
+    if (!held)
         return found;
     ReportReleased();
     return true;
@@ -572,7 +630,10 @@ void* __fastcall GetPlayableMissionDataDetour(void* self, void* out)
 {
     TraceCall(g_traceMissionData, "GetPlayableMissionData", self);
     if (self != nullptr)
+    {
         g_playerProfile.store(self, std::memory_order_relaxed);
+        DumpBuiltInTable(self);
+    }
     if (self == nullptr || out == nullptr || !ProfileHasNoRelease(self) || g_resizeRecords == nullptr)
         return g_originalMissionData(self, out);
 
@@ -1139,6 +1200,18 @@ void Mission_Install(const wchar_t* moduleDir)
         return;
     if (installed.exchange(1) != 0)
         return;
+
+    // [Mission] Enabled=0 leaves the game's own mission handling alone. Used to
+    // tell a hook problem apart from a card-data problem.
+    {
+        std::wstring path = moduleDir;
+        path += L"\\config.ini";
+        if (GetPrivateProfileIntW(L"Mission", L"Enabled", 1, path.c_str()) == 0)
+        {
+            LOG("Mission hooks disabled by [Mission] Enabled=0");
+            return;
+        }
+    }
 
     if (!InstallMissionHooks())
     {
