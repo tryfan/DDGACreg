@@ -202,6 +202,19 @@ bool ContentDb::EnsureSchema()
         "  updated_at INTEGER NOT NULL,"
         "  PRIMARY KEY (player_id, command)"
         ");"
+        "CREATE TABLE IF NOT EXISTS missions ("
+        "  player_id INTEGER NOT NULL,"
+        "  mission INTEGER NOT NULL,"
+        "  difficulty INTEGER NOT NULL,"
+        "  play_count INTEGER NOT NULL DEFAULT 0,"
+        "  clear_count INTEGER NOT NULL DEFAULT 0,"
+        "  rank INTEGER NOT NULL DEFAULT 1,"
+        "  total_score INTEGER NOT NULL DEFAULT 0,"
+        "  near_stop INTEGER NOT NULL DEFAULT 0,"
+        "  perfect_stop INTEGER NOT NULL DEFAULT 0,"
+        "  perfect_double INTEGER NOT NULL DEFAULT 0,"
+        "  PRIMARY KEY (player_id, mission, difficulty)"
+        ");"
         "CREATE INDEX IF NOT EXISTS leaderboards_board ON leaderboards(board, rank);");
 }
 
@@ -1295,4 +1308,123 @@ std::string ContentDb::LoadCommandBody(int64_t playerId, const std::string& comm
         body = ColumnText(stmt, 0);
     sqlite3_finalize(stmt);
     return body;
+}
+
+// MissionNumber / 10000 is the train line; the numbers below 10000 belong to
+// line 1. Same rule as the catalog generator and the DLL starter list.
+namespace {
+
+int LineOfMission(int mission)
+{
+    const int prefix = mission / 10000;
+    return prefix == 0 ? 1 : prefix;
+}
+
+} // namespace
+
+std::vector<MissionRow> ContentDb::Missions(int64_t playerId) const
+{
+    std::vector<MissionRow> rows;
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "SELECT mission, difficulty, play_count, clear_count, rank, total_score,"
+        " near_stop, perfect_stop, perfect_double"
+        " FROM missions WHERE player_id = ? ORDER BY mission, difficulty;";
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK)
+        return rows;
+    sqlite3_bind_int64(stmt, 1, playerId);
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        MissionRow row;
+        row.mission = sqlite3_column_int(stmt, 0);
+        row.difficulty = sqlite3_column_int(stmt, 1);
+        row.playCount = sqlite3_column_int(stmt, 2);
+        row.clearCount = sqlite3_column_int(stmt, 3);
+        row.rank = sqlite3_column_int(stmt, 4);
+        row.totalScore = sqlite3_column_int(stmt, 5);
+        row.nearStop = sqlite3_column_int(stmt, 6);
+        row.perfectStop = sqlite3_column_int(stmt, 7);
+        row.perfectDouble = sqlite3_column_int(stmt, 8);
+        rows.push_back(row);
+    }
+    sqlite3_finalize(stmt);
+    return rows;
+}
+
+bool ContentDb::SeedStarterMissions(int64_t playerId)
+{
+    if (playerId <= 0)
+        return false;
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT COUNT(*) FROM missions WHERE player_id = ?;", -1, &stmt, nullptr) != SQLITE_OK)
+        return false;
+    sqlite3_bind_int64(stmt, 1, playerId);
+    int existing = 0;
+    if (sqlite3_step(stmt) == SQLITE_ROW)
+        existing = sqlite3_column_int(stmt, 0);
+    sqlite3_finalize(stmt);
+    if (existing > 0)
+        return false;
+
+    int lastLine = -1;
+    for (const int mission : kGameMissionNumbers) {
+        const int line = LineOfMission(mission);
+        if (line == lastLine)
+            continue;
+        lastLine = line;
+        UnlockMission(playerId, mission, 1);
+    }
+    return true;
+}
+
+bool ContentDb::RecordMissionResult(int64_t playerId, const MissionRow& result, bool clear)
+{
+    if (playerId <= 0 || result.mission <= 0 || result.difficulty <= 0)
+        return false;
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "INSERT INTO missions (player_id, mission, difficulty, play_count, clear_count,"
+        " rank, total_score, near_stop, perfect_stop, perfect_double)"
+        " VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?)"
+        " ON CONFLICT(player_id, mission, difficulty) DO UPDATE SET"
+        "  play_count = play_count + 1,"
+        "  clear_count = clear_count + excluded.clear_count,"
+        "  rank = MAX(rank, excluded.rank),"
+        "  total_score = MAX(total_score, excluded.total_score),"
+        "  near_stop = MAX(near_stop, excluded.near_stop),"
+        "  perfect_stop = MAX(perfect_stop, excluded.perfect_stop),"
+        "  perfect_double = MAX(perfect_double, excluded.perfect_double);";
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK)
+        return false;
+    sqlite3_bind_int64(stmt, 1, playerId);
+    sqlite3_bind_int(stmt, 2, result.mission);
+    sqlite3_bind_int(stmt, 3, result.difficulty);
+    sqlite3_bind_int(stmt, 4, clear ? 1 : 0);
+    sqlite3_bind_int(stmt, 5, result.rank > 0 ? result.rank : 1);
+    sqlite3_bind_int(stmt, 6, result.totalScore);
+    sqlite3_bind_int(stmt, 7, result.nearStop);
+    sqlite3_bind_int(stmt, 8, result.perfectStop);
+    sqlite3_bind_int(stmt, 9, result.perfectDouble);
+    const int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE;
+}
+
+bool ContentDb::UnlockMission(int64_t playerId, int mission, int difficulty)
+{
+    if (playerId <= 0 || mission <= 0 || difficulty <= 0)
+        return false;
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "INSERT INTO missions (player_id, mission, difficulty, play_count, clear_count, rank)"
+        " VALUES (?, ?, ?, 0, 0, 1)"
+        " ON CONFLICT(player_id, mission, difficulty) DO NOTHING;";
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK)
+        return false;
+    sqlite3_bind_int64(stmt, 1, playerId);
+    sqlite3_bind_int(stmt, 2, mission);
+    sqlite3_bind_int(stmt, 3, difficulty);
+    const int rc = sqlite3_step(stmt);
+    const bool added = rc == SQLITE_DONE && sqlite3_changes(db_) > 0;
+    sqlite3_finalize(stmt);
+    return added;
 }
