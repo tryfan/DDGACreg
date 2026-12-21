@@ -436,7 +436,7 @@ bool FillStarterRecords(ScriptArray* array)
         PlayableRecord record{};
         record.vtable = g_recordVtable;
         record.mission = starters[i];
-        record.difficulty = 1; // Same value the content server sends at login.
+        record.difficulty = 0; // Easy. The screen asks with 0, so match it.
         record.rank = 1;       // EScoreRankType D; nothing played yet.
         records[i] = record;
     }
@@ -457,8 +457,16 @@ const void* PlayerForRecords(const void* self)
 bool FillCardRecords(const void* self, ScriptArray* array)
 {
     if (FillRecordsFromPlayable(self, array))
+    {
+        LOG("mission list: %d rows from the card, first %d/%d", array->count,
+            static_cast<const PlayableRecord*>(array->data)[0].mission,
+            static_cast<int>(static_cast<const PlayableRecord*>(array->data)[0].difficulty));
         return true;
-    return FillStarterRecords(array);
+    }
+    if (!FillStarterRecords(array))
+        return false;
+    LOG("mission list: card unreadable, %d starter rows at difficulty 0", array->count);
+    return true;
 }
 
 // Temporary: show what the line screen asks for and what we answer.
@@ -539,7 +547,7 @@ bool CardHoldsMission(int mission, int difficulty)
         }
         return false;
     }
-    if (difficulty > 1)
+    if (difficulty != 0)
         return false;
     int starters[32] = {};
     const int count = StarterMissionNumbers(starters, static_cast<int>(sizeof(starters) / sizeof(starters[0])));
@@ -604,8 +612,7 @@ char __fastcall GetPlayableMissionDetour(void* self, int mission, unsigned char 
     const char found = g_originalMission(self, mission, difficulty, out);
     if (found || self == nullptr || difficulty >= kDifficultyCount || !CatalogContains(mission))
         return found;
-    // `difficulty` counts from zero here; the login rows count from one.
-    const bool held = CardHoldsMission(mission, static_cast<int>(difficulty) + 1);
+    const bool held = CardHoldsMission(mission, static_cast<int>(difficulty));
     LogQuery(g_queryPlayable, "GetPlayableMission", mission, static_cast<int>(difficulty), held ? 1 : 0);
     if (!held)
         return found;
