@@ -318,6 +318,10 @@ bool FillCatalogRecords(ScriptArray* array)
             record.vtable = g_recordVtable;
             record.mission = mission;
             record.difficulty = static_cast<std::uint8_t>(difficulty);
+            // One play on the record so the cabinet does not treat the whole
+            // catalogue as newly released and queue a confirmation per row.
+            record.playCount = 1;
+            record.rank = 1; // EScoreRankType D.
             records[index] = record;
         }
     }

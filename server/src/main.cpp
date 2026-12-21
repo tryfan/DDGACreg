@@ -562,8 +562,8 @@ std::string UnlockedMissionFields()
         for (int difficulty = 1; difficulty <= kDifficultyCount; ++difficulty) {
             if (playable.size() > 1)
                 playable += ',';
-            // Rank 1 is EScoreRankType D; nothing is played yet.
-            playable += "[" + number + "," + std::to_string(difficulty) + ",0,0,1,0,0,0,0]";
+            // Play count 1 and rank 1 (EScoreRankType D): nothing is new.
+            playable += "[" + number + "," + std::to_string(difficulty) + ",1,0,1,0,0,0,0]";
         }
         if (realmode.size() > 1)
             realmode += ',';
